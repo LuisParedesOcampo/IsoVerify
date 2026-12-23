@@ -7,7 +7,8 @@ import pydicom
 import matplotlib.pyplot as plt
 import warnings
 from datetime import datetime
-import io
+
+import trends
 
 # -------------------------------
 # 1. CONFIGURACIÓN INICIAL
@@ -33,7 +34,11 @@ if "wl_figures" not in st.session_state:
 if "pdf_data" not in st.session_state:
     st.session_state.pdf_data = None
 if "df_trend" not in st.session_state:
-    st.session_state.df_trend = None
+    st.session_state.df_trend = trends.empty_trend()
+if "loaded_csv_id" not in st.session_state:
+    st.session_state.loaded_csv_id = None
+if "trend_unsaved" not in st.session_state:
+    st.session_state.trend_unsaved = False
 
 st.title("🎯 IsoVerify : Winston-Lutz Analysis")
 st.info("Online clinical tool for Winston Lutz calculations based on Pylinac")
@@ -43,111 +48,15 @@ st.info("Online clinical tool for Winston Lutz calculations based on Pylinac")
 # -------------------------------
 with st.sidebar:
     st.header("Analysis Parameters")
-    tolerance = st.number_input("Tolerance (mm)", value=1.0, step=0.1)
-    bb_size = st.number_input("BB Size (mm)", value=5.0, step=0.1)
-
-    st.divider()
-    st.header("📈 Trend Analysis")
-
-    trend_mode = st.radio(
-        "Trend Operation Mode",
-        ["👁️ View existing trend", "🆕 Create new machine trend", "➕ Add result to trend"]
+    tolerance = st.number_input("Tolerance (mm)", value=trends.DEFAULT_TOLERANCE_MM, min_value=0.1, step=0.1)
+    action_level = st.number_input(
+        "Action level (mm)", value=trends.DEFAULT_ACTION_LEVEL_MM, min_value=0.1, step=0.1,
+        help="Above this value the machine needs immediate engineering intervention."
     )
-
-    if trend_mode == "👁️ View existing trend":
-        trend_csv = st.file_uploader("Upload trend CSV", type="csv")
-        if trend_csv:
-            st.session_state.df_trend = pd.read_csv(trend_csv)
-
-    elif trend_mode == "🆕 Create new machine trend":
-        st.markdown("**New Machine Setup**")
-        machine_id = st.text_input("Machine ID (e.g. Linac1)")
-        operator = st.text_input("Operator Initials")
-        notes = st.text_input("Notes")
-
-        if st.button("📄 Generate Trend File"):
-            if st.session_state.analysis_complete:
-                res = st.session_state.wl_metrics
-                # USAMOS LA FECHA DEL DICOM, NO LA DE HOY
-                dicom_date = res.get("date", datetime.now().strftime("%Y-%m-%d %H:%M"))
-
-                new_row = {
-                    "date": dicom_date,
-                    "machine_id": machine_id,
-                    "operator": operator,
-                    "max_2d_mm": round(res["max_2d"], 3),
-                    "gantry_iso_mm": round(res["gantry_3d"], 3),
-                    "tolerance_mm": tolerance,
-                    "pass_fail": "PASS" if res["max_2d"] <= tolerance else "FAIL",
-                    "bb_size_mm": bb_size,
-                    "n_images": res["n_images"],
-                    "notes": notes
-                }
-                df_new = pd.DataFrame([new_row])
-                st.session_state.df_trend = df_new
-
-                st.success(f"Trend created with date: {dicom_date}")
-
-                csv = df_new.to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="⬇️ Download CSV Now",
-                    data=csv,
-                    file_name=f"WL_Trend_{machine_id}.csv",
-                    mime="text/csv",
-                    key="sidebar_dl_new"
-                )
-            else:
-                st.error("Run analysis first!")
-
-    elif trend_mode == "➕ Add result to trend":
-        trend_csv = st.file_uploader("Upload existing CSV", type="csv")
-        operator = st.text_input("Operator")
-        notes = st.text_input("Notes")
-
-        if st.button("➕ Append Result"):
-            if st.session_state.analysis_complete and trend_csv:
-                try:
-                    df_existing = pd.read_csv(trend_csv)
-                    res = st.session_state.wl_metrics
-                    # USAMOS LA FECHA DEL DICOM
-                    dicom_date = res.get("date", datetime.now().strftime("%Y-%m-%d %H:%M"))
-
-                    current_id = df_existing["machine_id"].iloc[0] if "machine_id" in df_existing.columns else "Unknown"
-
-                    new_row = {
-                        "date": dicom_date,
-                        "machine_id": current_id,
-                        "operator": operator,
-                        "max_2d_mm": round(res["max_2d"], 3),
-                        "gantry_iso_mm": round(res["gantry_3d"], 3),
-                        "tolerance_mm": tolerance,
-                        "pass_fail": "PASS" if res["max_2d"] <= tolerance else "FAIL",
-                        "bb_size_mm": bb_size,
-                        "n_images": res["n_images"],
-                        "notes": notes
-                    }
-                    df_updated = pd.concat([df_existing, pd.DataFrame([new_row])], ignore_index=True)
-                    # Ordenar por fecha para que la gráfica tenga sentido cronológico
-                    df_updated['date_dt'] = pd.to_datetime(df_updated['date'])
-                    df_updated = df_updated.sort_values(by='date_dt').drop(columns=['date_dt'])
-
-                    st.session_state.df_trend = df_updated
-
-                    st.success(f"Result added for date: {dicom_date}")
-
-                    csv = df_updated.to_csv(index=False).encode("utf-8")
-                    st.download_button(
-                        label="⬇️ Download Updated CSV",
-                        data=csv,
-                        file_name=f"WL_Trend_{current_id}.csv",
-                        mime="text/csv",
-                        key="sidebar_dl_append"
-                    )
-
-                except Exception as e:
-                    st.error(f"Error: {e}")
-            else:
-                st.error("Run analysis and upload CSV first!")
+    if action_level < tolerance:
+        st.warning("The action level is below the tolerance. The tolerance is used for both.")
+        action_level = tolerance
+    bb_size = st.number_input("BB Size (mm)", value=5.0, step=0.1)
 
 # -------------------------------
 # 4. LÓGICA DE ANÁLISIS (PROTEGIDA)
@@ -183,12 +92,15 @@ if st.button("▶️ Run Winston–Lutz Analysis"):
                 first_file.seek(0)
 
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    for uploaded_file in uploaded_files:
+                    images_dir = os.path.join(tmpdir, "images")
+                    os.mkdir(images_dir)
+                    for index, uploaded_file in enumerate(uploaded_files):
                         uploaded_file.seek(0)
-                        with open(os.path.join(tmpdir, uploaded_file.name), 'wb') as f:
+                        # El índice evita que dos archivos con el mismo nombre se sobrescriban
+                        with open(os.path.join(images_dir, f"{index:04d}.dcm"), 'wb') as f:
                             f.write(uploaded_file.read())
 
-                    wl = WinstonLutz(tmpdir)
+                    wl = WinstonLutz(images_dir)
                     wl.analyze(bb_size_mm=bb_size)
 
                     res = wl.results_data()
@@ -198,6 +110,7 @@ if st.button("▶️ Run Winston–Lutz Analysis"):
                         "max_2d": res.max_2d_cax_to_bb_mm,
                         "gantry_3d": res.gantry_3d_iso_diameter_mm,
                         "n_images": len(wl.images),
+                        "bb_size": bb_size,
                         "shift_instructions": wl.bb_shift_instructions()
                     }
 
@@ -215,10 +128,12 @@ if st.button("▶️ Run Winston–Lutz Analysis"):
                         individual_figs.append((label, fig))
                     st.session_state.wl_figures["individual"] = individual_figs
 
-                    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_pdf:
-                        wl.publish_pdf(tmp_pdf.name, metadata={"Tolerance": f"{tolerance} mm"})
-                        with open(tmp_pdf.name, "rb") as f:
-                            st.session_state.pdf_data = f.read()
+                    pdf_path = os.path.join(tmpdir, "report.pdf")
+                    wl.publish_pdf(pdf_path, metadata={
+                        "Tolerance": f"{tolerance} mm", "Action level": f"{action_level} mm"
+                    })
+                    with open(pdf_path, "rb") as f:
+                        st.session_state.pdf_data = f.read()
 
                     st.session_state.analysis_complete = True
 
@@ -240,10 +155,15 @@ if st.session_state.analysis_complete:
     c1.metric("Max 2D Distance", f"{metrics['max_2d']:.3f} mm")
     c2.metric("Gantry Iso (Ø)", f"{metrics['gantry_3d']:.3f} mm")
 
-    if metrics['max_2d'] <= tolerance:
-        c3.success(f"✅ PASS (Tol: {tolerance}mm)")
+    status = trends.classify(metrics["max_2d"], tolerance, action_level)
+    if status == trends.IN_TOLERANCE:
+        c3.success(f"✅ PASS (Tol: {tolerance:g} mm)")
+    elif status == trends.OUT_OF_TOLERANCE:
+        c3.warning(f"⚠️ FAIL: out of tolerance (Tol: {tolerance:g} mm)")
     else:
-        c3.error(f"❌ FAIL (Tol: {tolerance}mm)")
+        c3.error(f"⛔ FAIL: above action level ({action_level:g} mm)")
+        st.error("**Immediate engineering intervention required.** "
+                 f"Max 2D distance is {metrics['max_2d']:.3f} mm.")
 
     st.info(f"**🛠 Couch Shift:** {metrics['shift_instructions']}")
 
@@ -265,30 +185,111 @@ if st.session_state.analysis_complete:
                     st.pyplot(fig)
 
 # -------------------------------
-# 6. GRÁFICA DE TENDENCIAS
+# 6. TENDENCIA POR MÁQUINA
 # -------------------------------
-if st.session_state.df_trend is not None and not st.session_state.df_trend.empty:
-    st.divider()
-    st.subheader("📊 Historical Trend")
+st.divider()
+st.subheader("📈 Machine Trend")
 
-    df_chart = st.session_state.df_trend.copy()
-
+trend_csv = st.file_uploader("Load a trend CSV", type="csv", help="It is merged with the results already shown below.")
+# Cada archivo se carga una sola vez, para no pisar los resultados añadidos después
+if trend_csv and trend_csv.file_id != st.session_state.loaded_csv_id:
+    st.session_state.loaded_csv_id = trend_csv.file_id
     try:
-        df_chart['date'] = pd.to_datetime(df_chart['date'])
-        # Ordenamos por fecha para que la línea no haga zig-zag si subes datos antiguos
-        df_chart = df_chart.sort_values(by='date')
-
-        machine_label = df_chart['machine_id'].iloc[0] if 'machine_id' in df_chart.columns else "Unknown"
-
-        fig, ax = plt.subplots(figsize=(10, 4))
-        ax.plot(df_chart['date'], df_chart['max_2d_mm'], marker='o', linestyle='-')
-        ax.axhline(y=tolerance, color='r', linestyle='--')
-        ax.set_title(f"Stability: {machine_label}")
-        ax.grid(True, alpha=0.3)
-        st.pyplot(fig)
-
+        loaded, load_warnings = trends.load_trend_csv(trend_csv.getvalue())
+        st.session_state.df_trend, n_added = trends.merge_trends(st.session_state.df_trend, loaded)
+        st.success(f"{n_added} result(s) loaded.")
+        for message in load_warnings:
+            st.warning(message)
     except Exception as e:
-        st.error(f"Error plotting trend: {e}")
+        st.error(f"Could not read the CSV: {e}")
+
+if st.session_state.analysis_complete:
+    known_machines = sorted(st.session_state.df_trend["machine_id"].astype(str).unique())
+    with st.form("add_result"):
+        st.markdown(f"**Add the current result** ({st.session_state.wl_metrics['date']})")
+        f1, f2, f3 = st.columns(3)
+        machine_id = f1.selectbox(
+            "Machine ID", known_machines, index=0 if len(known_machines) == 1 else None,
+            accept_new_options=True, placeholder="Choose or type, e.g. Linac1"
+        )
+        operator = f2.text_input("Operator Initials")
+        notes = f3.text_input("Notes")
+        if st.form_submit_button("➕ Add to trend"):
+            if not (machine_id or "").strip():
+                st.error("Enter a machine ID first.")
+            else:
+                row = trends.make_row(
+                    st.session_state.wl_metrics, machine_id, operator, notes, tolerance, action_level
+                )
+                st.session_state.df_trend, n_added = trends.merge_trends(st.session_state.df_trend, row)
+                if n_added:
+                    st.session_state.trend_unsaved = True
+                    st.session_state.trend_machine = machine_id.strip()
+                    st.success("Result added.")
+                else:
+                    st.info("This result is already in the trend.")
+
+df_trend = st.session_state.df_trend
+if df_trend.empty:
+    st.caption("Load a CSV, or run an analysis and add its result, to see the trend.")
+else:
+    f1, f2, f3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+    machine = f1.selectbox("Machine", sorted(df_trend["machine_id"].astype(str).unique()), key="trend_machine")
+    df_plot = trends.prepare_for_plot(df_trend, machine, tolerance, action_level)
+
+    if df_plot.empty:
+        st.info("This machine has no results that can be plotted.")
+    else:
+        first_day, last_day = df_plot["date"].min().date(), df_plot["date"].max().date()
+        # La clave cambia con los datos, para que el rango incluya siempre los resultados nuevos
+        date_range = f2.date_input(
+            "Dates", value=(first_day, last_day), min_value=first_day, max_value=last_day,
+            key=f"trend_dates_{machine}_{first_day}_{last_day}"
+        )
+        show_gantry = f3.checkbox("Gantry isocenter", value=True)
+        if len(date_range) == 2:
+            days = df_plot["date"].dt.date
+            df_plot = df_plot[(days >= date_range[0]) & (days <= date_range[1])]
+
+        if df_plot.empty:
+            st.info("There are no results in these dates.")
+        else:
+            values = df_plot["max_2d_mm"]
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Latest max 2D", f"{values.iloc[-1]:.3f} mm",
+                delta=f"{values.iloc[-1] - values.iloc[-2]:+.3f} mm" if len(values) > 1 else None,
+                delta_color="inverse"
+            )
+            m2.metric("Mean max 2D", f"{values.mean():.3f} mm")
+            m3.metric("Out of tolerance", f"{int((values > tolerance).sum())} of {len(values)}")
+            m4.metric("Above action level", f"{int((values > action_level).sum())} of {len(values)}")
+
+            st.altair_chart(
+                trends.build_chart(df_plot, tolerance, action_level, show_gantry), width="stretch"
+            )
+            st.caption("The limits apply to the max 2D distance, not to the gantry isocenter diameter. "
+                       "Every point is judged with the limits set in the sidebar.")
+            with st.expander("Results table"):
+                st.dataframe(df_plot.sort_values("date", ascending=False), hide_index=True)
+
+    if st.session_state.trend_unsaved:
+        st.warning("You have new results. Download the CSV to keep them: this page does not store them.")
+
+
+    def mark_saved():
+        st.session_state.trend_unsaved = False
+
+
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        "⬇️ Download trend CSV (all machines)", df_trend.to_csv(index=False).encode("utf-8"),
+        file_name="WL_Trend.csv", mime="text/csv", on_click=mark_saved
+    )
+    if d2.button("🗑️ Clear trend from this page"):
+        st.session_state.df_trend = trends.empty_trend()
+        st.session_state.trend_unsaved = False
+        st.rerun()
 
 # -------------------------------
 # FOOTER / LEGAL
@@ -326,4 +327,4 @@ I am open to collaborations and professional opportunities in Medical Physics an
 - **Email:** luisfernandoparedes2@gmail.com
 
 *Developed by a Clinical Medical Physicist*
-""")
+""")
