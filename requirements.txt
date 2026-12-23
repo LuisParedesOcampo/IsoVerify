@@ -1,8 +1,9 @@
-## requirements.txt
-streamlit>=1.30
-pylinac>=3.10
-pydicom>=2.4
-pandas>=2.0
+# pylinac calcula los resultados: súbela solo a propósito y con las pruebas en verde
+pylinac==3.51.0
+streamlit>=1.50
+pydicom>=2.4,<3
+pandas>=2.2
 matplotlib>=3.7
 numpy>=1.24
+altair>=5.5
 starlette<1.4.0

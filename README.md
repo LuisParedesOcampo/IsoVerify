@@ -23,7 +23,14 @@ This application is built using **Streamlit** and **pylinac**, allowing medical 
 - 🛠 Couch shift vector calculation (with coordinate system warning)
 - 📸 Individual image visualization
 - 📄 One-click PDF report generation (pylinac official report)
+- 🚦 Configurable tolerance (default 1 mm) and action level (default 1.5 mm)
+- 📈 Trend per machine, with date filter and out-of-tolerance results marked
 - 🌐 Web-based UI (Streamlit)
+
+### Trend data
+
+The app does not store results. Load your trend CSV, add the new results and download it again.
+One CSV can hold several machines, and files from earlier versions still work.
 
 ---
 
@@ -44,4 +51,19 @@ This software does **not replace clinical judgment**.
 
 ```bash
 git clone https://github.com/LuisParedesOcampo/IsoVerify
-cd winston-lutz-streamlit
+cd IsoVerify
+```
+
+### 2. Install and run (Python 3.11 or later)
+
+```bash
+pip install -r requirements.txt
+streamlit run main.py
+```
+
+### 3. Run the tests
+
+```bash
+pip install pytest
+pytest
+```
